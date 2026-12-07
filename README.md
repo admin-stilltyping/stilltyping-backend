@@ -172,3 +172,51 @@ app/
   routes/        auth.py, api.py, webhook.py
 tests/           pytest suite, fake Instagram, E2E server
 ```
+
+## Custom flows (accounts run by code)
+
+Most accounts answer with automations. An account can instead have a **custom flow**: every
+comment and DM (including button taps and `ig.me?ref=` link opens) is handed to code — another
+server, or a Python function in `custom_flows.HANDLERS`. Spam filters still run first. Accounts
+are matched on the Instagram account id from the webhook, never the username.
+
+How it works (`app/custom_flows.py`, `app/routes/relay.py`):
+
+1. Meta → `/webhook` → the account has an enabled flow → the event is POSTed to the flow's URL
+   in Meta's own JSON shape, plus `"ts"`, with headers `X-Stilltyping-Account: <ig id>` and
+   `X-Stilltyping-Signature: sha256=<HMAC-SHA256 of the body with the flow secret>`. One retry
+   on a network error or 5xx. Logged in Activity as **Custom flow** (or Failed).
+2. The flow's server answers through `POST /api/relay/send`, signed the same way (with a fresh
+   `ts`; requests more than 5 minutes off are refused): `message` (any Send API message: text,
+   quick replies, image), `comment_reply`, or `username`. The Instagram token never leaves
+   stilltyping.
+3. The dashboard shows the flow as a card above the auto-replies, with Pause/Resume and an
+   "Edit" link to where the flow is designed. Paused, the account's auto-replies answer again.
+
+Set one up (from a shell with the production environment):
+
+```
+python -m app.custom_flows add <ig_user_id> --label "Jadhagam Pro" \
+    --url https://<jadhagam api>/webhooks/stilltyping \
+    --edit-url "https://<jadhagam admin>/#instagram" --username jadhagam.pro
+# prints the secret once; give it to the receiving app
+python -m app.custom_flows enable <ig_user_id>      # or: disable, rotate-secret, remove, list
+```
+
+Accounts with a flow are also subscribed to `messaging_postbacks` and `messaging_referral`
+(maintenance does it within 6 hours; it also runs when the server starts).
+The Meta app's Webhooks → Instagram product must have those two fields switched on as well.
+
+### Switching @jadhagam.pro over
+
+1. Deploy this backend and the dashboard. Sign in to stilltyping with the Google account that
+   should own @jadhagam.pro and connect it (one Instagram account per sign-in).
+2. `python -m app.custom_flows add …` as above — it starts **off**, so the account's (empty)
+   automations stay in charge. Copy the secret.
+3. Jadhagam admin → Instagram → Connection → *Through stilltyping*: stilltyping address and the
+   secret. On Save, Jadhagam's own Meta app is unsubscribed from the account, so nothing is
+   answered twice; posting still uses Jadhagam's own token.
+4. `python -m app.custom_flows enable <ig_user_id>`. DM the account from a test profile: the
+   reply should come, and stilltyping's Activity shows it as **Custom flow**.
+5. To go back: Pause the card in stilltyping, clear the stilltyping address in Jadhagam admin and Save
+   (Jadhagam's app subscribes to the account's webhooks again).

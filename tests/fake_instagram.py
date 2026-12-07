@@ -73,6 +73,10 @@ class FakeInstagram:
         self.sent_messages.append({"recipient_id": recipient_id, "text": text})
         return {"message_id": f"m-{recipient_id}"}
 
+    def send_message(self, token: str, ig_user_id: str, recipient: dict, message: dict) -> dict:
+        self.sent_messages.append({"recipient": recipient, "message": message})
+        return {"message_id": "m-relay"}
+
     def get_sender_username(self, token: str, sender_id: str) -> str | None:
         return "demo.follower"
 
