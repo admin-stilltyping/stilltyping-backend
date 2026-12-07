@@ -10,7 +10,8 @@ from ..deps import current_account, current_user, get_ctx, get_db, user_account
 from ..instagram import InstagramError
 from ..matcher import clean_username, parse_keywords, preview
 from ..moderation import filter_name
-from ..models import Account, Activity, PlanInterest, Rule, User, as_utc, utcnow
+from .. import custom_flows
+from ..models import Account, Activity, CustomFlow, PlanInterest, Rule, User, as_utc, utcnow
 from ..plan import ACTIVE_AUTOMATIONS, active_automations, replies_this_month, usage
 from ..security import analytics_id
 from ..services import (
@@ -232,7 +233,14 @@ def _me(db: Session, account: Account, secret: str = "", base_url: str = "") -> 
         "stats": account_stats(db, account.ig_user_id),
         "plan": usage(db, account, base_url),
         "safety": _safety(account),
+        # Set up by our team for accounts run by code (custom_flows.py); null for everyone else
+        "custom_flow": _custom_flow(db, account),
     }
+
+
+def _custom_flow(db: Session, account: Account) -> dict | None:
+    flow = db.get(CustomFlow, account.ig_user_id)
+    return custom_flows.summary(db, flow) if flow else None
 
 
 def _user(user: User, secret: str = "") -> dict:
@@ -306,6 +314,22 @@ def disconnect_instagram(account: Account = Depends(current_account), ctx: AppCo
     """Disconnects Instagram and deletes its automations and log. The sign-in stays."""
     delete_account_data(ctx, account.ig_user_id)
     return Response(status_code=204)
+
+
+class CustomFlowIn(BaseModel):
+    enabled: bool
+
+
+@router.patch("/custom-flow")
+def update_custom_flow(body: CustomFlowIn, db: Session = Depends(get_db), account: Account = Depends(current_account)):
+    """Switch the account's custom flow on or off. Off, its automations answer instead.
+    Only switching: the flow itself is set up by our team (python -m app.custom_flows)."""
+    flow = db.get(CustomFlow, account.ig_user_id)
+    if flow is None:
+        raise HTTPException(status_code=404, detail="This account has no custom flow")
+    flow.enabled = body.enabled
+    db.commit()
+    return custom_flows.summary(db, flow)
 
 
 @router.post("/plan/interest", status_code=204)

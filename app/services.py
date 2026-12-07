@@ -1,11 +1,13 @@
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+import httpx
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
+from . import custom_flows
 from .config import Settings
 from .google import GoogleClient
 from .instagram import InstagramClient, InstagramError, is_auth_error
@@ -16,6 +18,7 @@ from .models import (
     INSTAGRAM_ACCOUNTS_PER_USER,
     Account,
     Activity,
+    CustomFlow,
     ProcessedComment,
     ProcessedMessage,
     RecentComment,
@@ -56,6 +59,8 @@ class AppContext:
     ig: InstagramClient
     cipher: TokenCipher
     google: GoogleClient
+    # Outgoing calls that aren't Instagram's or Google's (custom flows forwarding events)
+    http: httpx.Client = field(default_factory=lambda: httpx.Client(timeout=custom_flows.FORWARD_TIMEOUT_SECONDS))
 
 
 class ConnectRefused(Exception):
@@ -176,6 +181,11 @@ def handle_comment(ctx: AppContext, ig_user_id: str, comment: dict) -> None:
         verdict = moderate(db, account, list(rules), comment_id, media_id, commenter_id, commenter.get("username"), text)
         if verdict:
             act_on_comment(ctx, db, account, comment_id, media_id, commenter, text, verdict)
+            return
+        flow = custom_flows.active_flow(db, ig_user_id)
+        if flow is not None:
+            # A custom flow answers this account instead of its automations
+            custom_flows.take_comment(ctx, db, account, flow, comment)
             return
         rule = find_matching_rule(rules, media_id, text)
         if rule is None:
@@ -391,6 +401,15 @@ def handle_message(ctx: AppContext, ig_user_id: str, event: dict) -> None:
     # echoes are dropped before any other work happens.
     if message.get("is_echo") or sender_id == ig_user_id:
         return
+
+    with ctx.sessions() as db:
+        flow = custom_flows.active_flow(db, ig_user_id)
+        account = db.get(Account, ig_user_id) if flow is not None else None
+        if flow is not None and account is not None:
+            # Before the text-only checks below: a flow also needs button taps (postbacks),
+            # DM-link opens (referrals) and photos, which automations ignore.
+            custom_flows.take_message(ctx, db, account, flow, event, message_source(message))
+            return
     if not message_id or not sender_id:
         return  # read receipts, delivery reports and reactions carry no message
     source = message_source(message)
@@ -494,8 +513,10 @@ def connect_account(ctx: AppContext, code: str, user_id: str) -> Account:
         check_can_connect(db, user_id, ig_user_id, profile.get("username") or ig_user_id)
 
     webhook_error = None
+    with ctx.sessions() as db:
+        fields = webhook_fields(ctx, db, ig_user_id)
     try:
-        ctx.ig.subscribe_to_webhooks(token, ig_user_id)
+        subscribe(ctx, token, ig_user_id, fields)
     except InstagramError as exc:
         log.warning("Webhook subscription failed for %s: %s", profile.get("username"), exc)
         webhook_error = str(exc)
@@ -514,7 +535,7 @@ def connect_account(ctx: AppContext, code: str, user_id: str) -> Account:
         account.token_expires_at = utcnow() + timedelta(seconds=expires_in or 100 * 365 * 24 * 3600)
         account.webhook_subscribed = webhook_error is None
         account.webhook_error = webhook_error
-        account.subscribed_fields = ctx.ig.WEBHOOK_FIELDS if webhook_error is None else ""
+        account.subscribed_fields = fields if webhook_error is None else ""
         account.token_invalid = False  # this token is brand new, whatever the old one did
         account.user_id = user_id
         db.add(account)
@@ -522,13 +543,26 @@ def connect_account(ctx: AppContext, code: str, user_id: str) -> Account:
         return account
 
 
+def webhook_fields(ctx: AppContext, db: Session, ig_user_id: str) -> str:
+    """What this account should be subscribed to: more for an account with a custom flow."""
+    return custom_flows.FLOW_WEBHOOK_FIELDS if db.get(CustomFlow, ig_user_id) else ctx.ig.WEBHOOK_FIELDS
+
+
+def subscribe(ctx: AppContext, token: str, ig_user_id: str, fields: str) -> None:
+    if fields == ctx.ig.WEBHOOK_FIELDS:
+        ctx.ig.subscribe_to_webhooks(token, ig_user_id)
+    else:
+        ctx.ig.subscribe_to_webhooks(token, ig_user_id, fields=fields)
+
+
 def resubscribe_webhooks(ctx: AppContext, ig_user_id: str) -> Account:
     with ctx.sessions() as db:
         account = db.get(Account, ig_user_id)
+        fields = webhook_fields(ctx, db, ig_user_id)
         try:
-            ctx.ig.subscribe_to_webhooks(ctx.cipher.decrypt(account.access_token_encrypted), ig_user_id)
+            subscribe(ctx, ctx.cipher.decrypt(account.access_token_encrypted), ig_user_id, fields)
             account.webhook_subscribed, account.webhook_error = True, None
-            account.subscribed_fields = ctx.ig.WEBHOOK_FIELDS
+            account.subscribed_fields = fields
             account.token_invalid = False
         except (InstagramError, ValueError) as exc:
             account.webhook_subscribed, account.webhook_error = False, str(exc)
@@ -545,19 +579,19 @@ def resubscribe_outdated_accounts(ctx: AppContext) -> int:
     subscribed, just to the old list — and have no control that would fix it, so this
     closes the gap for them without anyone having to do anything.
     """
-    fields = ctx.ig.WEBHOOK_FIELDS
     updated = 0
     with ctx.sessions() as db:
-        stale = db.scalars(
-            select(Account).where(
-                or_(Account.subscribed_fields.is_(None), Account.subscribed_fields != fields)
-            )
-        ).all()
+        # Per account: one with a custom flow (added or removed since) wants a different list
+        flows = set(db.scalars(select(CustomFlow.ig_user_id)))
+        stale = [
+            a for a in db.scalars(select(Account)).all()
+            if (a.subscribed_fields or "")
+            != (custom_flows.FLOW_WEBHOOK_FIELDS if a.ig_user_id in flows else ctx.ig.WEBHOOK_FIELDS)
+        ]
         for account in stale:
+            fields = custom_flows.FLOW_WEBHOOK_FIELDS if account.ig_user_id in flows else ctx.ig.WEBHOOK_FIELDS
             try:
-                ctx.ig.subscribe_to_webhooks(
-                    ctx.cipher.decrypt(account.access_token_encrypted), account.ig_user_id
-                )
+                subscribe(ctx, ctx.cipher.decrypt(account.access_token_encrypted), account.ig_user_id, fields)
             except (InstagramError, ValueError) as exc:
                 # Leave the stored value behind, so the next run tries this account again
                 log.warning("Could not update webhook fields for @%s: %s", account.username, exc)

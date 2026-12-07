@@ -205,3 +205,31 @@ class Activity(Base):
     status: Mapped[str] = mapped_column(String(16))
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CustomFlow(Base):
+    """An account whose comments and DMs are run by code instead of automations
+    (see custom_flows.py). Set up by our team with `python -m app.custom_flows`."""
+
+    __tablename__ = "custom_flows"
+
+    # The Instagram account id from webhooks. Not a foreign key: a flow can be set up
+    # before the account is connected, and outlives a reconnect.
+    ig_user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # Only a reminder of whose account this is; usernames change, the id doesn't
+    username: Mapped[str | None] = mapped_column(String(64))
+    # Shown on the dashboard, e.g. "Jadhagam Pro"
+    label: Mapped[str] = mapped_column(String(80))
+    # "forward", or the name of a Python handler in custom_flows.HANDLERS
+    handler: Mapped[str] = mapped_column(String(32), default="forward")
+    url: Mapped[str | None] = mapped_column(Text)
+    # Signs what we forward and what the flow's server sends back; encrypted like tokens
+    secret_encrypted: Mapped[str] = mapped_column(Text)
+    # Where "Edit flow" on the dashboard goes (the flow designer lives in the other app)
+    edit_url: Mapped[str | None] = mapped_column(Text)
+    # Off: the account's ordinary automations answer, as if there were no flow
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Messages the flow sent through /api/relay/send
+    sent_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

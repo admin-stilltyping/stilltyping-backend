@@ -14,7 +14,7 @@ from .config import Settings
 from .database import create_tables, make_engine, make_session_factory
 from .google import GoogleClient
 from .instagram import InstagramClient
-from .routes import api, auth, webhook
+from .routes import api, auth, relay, webhook
 from .security import TokenCipher
 from .services import (
     AppContext,
@@ -121,6 +121,7 @@ def create_app(
     app.include_router(auth.router)
     app.include_router(api.router)
     app.include_router(webhook.router)
+    app.include_router(relay.router)
 
     # Optionally serve a built stilltyping-frontend from the same origin (single-service deploys, E2E tests).
     # Normally the frontend is hosted separately and proxies /api, /auth and /webhook to this app.

@@ -208,12 +208,13 @@ class InstagramClient:
     # instagram_manage_comments, messages by instagram_manage_messages.
     WEBHOOK_FIELDS = "comments,messages"
 
-    def subscribe_to_webhooks(self, token: str, ig_user_id: str) -> dict:
-        """Ask Instagram to send this account's comment and DM events to our webhook."""
+    def subscribe_to_webhooks(self, token: str, ig_user_id: str, fields: str | None = None) -> dict:
+        """Ask Instagram to send this account's comment and DM events to our webhook.
+        fields: a longer list for accounts with a custom flow (see custom_flows.py)."""
         return self._request(
             "POST",
             f"{self.graph}/{ig_user_id}/subscribed_apps",
-            params={"subscribed_fields": self.WEBHOOK_FIELDS, "access_token": token},
+            params={"subscribed_fields": fields or self.WEBHOOK_FIELDS, "access_token": token},
         )
 
     def list_media(self, token: str, ig_user_id: str, limit: int = 100) -> list[dict]:
@@ -252,6 +253,17 @@ class InstagramClient:
             f"{self.graph}/{ig_user_id}/messages",
             headers={"Authorization": f"Bearer {token}"},
             json={"recipient": {"id": recipient_id}, "message": {"text": text}},
+        )
+
+    def send_message(self, token: str, ig_user_id: str, recipient: dict, message: dict) -> dict:
+        """Any Send API message: text with quick replies, an image, a template. Used by
+        custom flows through the relay, which builds richer messages than automations do.
+        recipient is {"id": ...} for a DM thread or {"comment_id": ...} for a private reply."""
+        return self._request(
+            "POST",
+            f"{self.graph}/{ig_user_id}/messages",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"recipient": recipient, "message": message},
         )
 
     def get_sender_username(self, token: str, sender_id: str) -> str | None:
